@@ -95,6 +95,7 @@ export function Toolbar({
           <input
             type="range"
             aria-label="Volume"
+            aria-valuetext={`${Math.round(player.volume * 100)} percent`}
             min={0}
             max={1}
             step={0.02}
@@ -140,6 +141,19 @@ export function Toolbar({
               <span className="w2k-lcd-time">{fmtTime(player.currentTime)}</span>
               <div
                 className="w2k-lcd-track"
+                role="slider"
+                tabIndex={0}
+                aria-label="Seek"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(player.duration || 0)}
+                aria-valuenow={Math.round(player.currentTime)}
+                aria-valuetext={`${fmtTime(player.currentTime)} of ${fmtTime(player.duration)}`}
+                onKeyDown={(e) => {
+                  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+                  e.preventDefault();
+                  const step = e.key === 'ArrowRight' ? 5 : -5;
+                  player.seek(Math.min(Math.max(0, player.currentTime + step), player.duration || 0));
+                }}
                 onClick={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
                   const ratio = (e.clientX - rect.left) / rect.width;

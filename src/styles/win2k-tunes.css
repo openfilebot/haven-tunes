@@ -256,6 +256,8 @@ button:disabled {
 .w2k-btn-xs {
   padding: 1px 6px;
   font-size: 10.5px;
+  min-width: 24px;
+  min-height: 24px;
 }
 
 /* Brushed Win2k Silver Toolbar */
@@ -285,6 +287,8 @@ button:disabled {
 .w2k-nav-btn {
   padding: 3px 6px;
   font-size: 10px;
+  min-width: 24px;
+  min-height: 24px;
 }
 
 .w2k-transport {
@@ -1087,6 +1091,13 @@ tr.selected .w2k-star.on {
   color: #555;
 }
 
+.w2k-empty-pane .w2k-btn {
+  min-height: 36px;
+  min-width: 120px;
+  padding: 6px 14px;
+  font-size: 12px;
+}
+
 /* Status Bar */
 .w2k-statusbar {
   height: 24px;
@@ -1188,9 +1199,13 @@ tr.selected .w2k-star.on {
   .w2k-eq.playing span { animation: none !important; }
 }
 
-button:focus-visible {
-  outline: 1px dotted #000;
-  outline-offset: -3px;
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid #000;
+  outline-offset: -2px;
+  box-shadow: 0 0 0 4px rgba(255, 235, 59, 0.85);
 }
 
 .w2k-sr-only, .sr-only {
