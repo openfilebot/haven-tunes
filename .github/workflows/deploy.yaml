@@ -45,7 +45,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Checkout haven-aol sibling (file: dependency)
+      - name: Checkout haven-aol sibling for file dependency
         run: git clone --depth 1 https://github.com/openfilebot/haven-aol.git ../haven-aol
 
       - name: Build haven-aol sibling
