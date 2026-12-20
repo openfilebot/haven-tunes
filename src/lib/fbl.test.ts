@@ -51,20 +51,30 @@ function manifestCar(rootCid: Uint8Array, blocks: Array<{ cid: Uint8Array; block
   return new Uint8Array(parts);
 }
 
+/** A stored piece: one raw block in a CARv1 envelope, as retrieval returns it. */
+function pieceCar(block: Uint8Array, cid: Uint8Array): Uint8Array {
+  const headerBody = new Uint8Array([
+    ...cborHead(5, 1), ...cborText('version'), ...cborHead(0, 1),
+  ]);
+  const section = new Uint8Array([...cid, ...block]);
+  return new Uint8Array([...varint(headerBody.length), ...headerBody, ...varint(section.length), ...section]);
+}
+
 function fixture(file: Uint8Array, leafSizes: number[], withIndex = true) {
   const leaves: Array<readonly [number, Uint8Array]> = [];
   const dataByPiece = new Map<string, Uint8Array>();
   let off = 0;
   leafSizes.forEach((len, i) => {
     const slice = file.slice(off, off + len);
-    leaves.push([len, rawCid(slice)]);
-    dataByPiece.set(`bafkzcibleaf${i}piece`, slice);
+    const cid = rawCid(slice);
+    leaves.push([len, cid]);
+    dataByPiece.set(`bafkzcibleaf${i}piece`, pieceCar(slice, cid));
     off += len;
   });
   const { rootCid, blocks } = encodeRoot(leaves as Array<[number, Uint8Array]>);
   const pieces = [...dataByPiece.keys()];
   const manifest = manifestCar(rootCid, blocks, withIndex ? pieces : null);
-  dataByPiece.set('bafkzcibmanifestpiece', manifest);
+  dataByPiece.set('bafkzcibmanifestpiece', pieceCar(manifest, rawCid(manifest)));
   return {
     item: { pieceCid: 'bafkzcibmanifestpiece', fcid: cidBytesToStr(rootCid) },
     fetchPiece: async (piece: string) => dataByPiece.get(piece) ?? null,
