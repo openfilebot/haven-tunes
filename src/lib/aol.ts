@@ -17,6 +17,7 @@ import {
   FeeStreamingSession,
   registerFeeStreamSession,
 } from './feeStream';
+import { fetchFblStoredBytes, isFblCandidate } from './fbl';
 import { getHavenOsBridge } from './osBridge';
 import { sniffMimeType } from './sniffMime';
 
@@ -488,7 +489,8 @@ export async function fetchAndPrepareMediaUrl(
   // Unknown-mime records skip streaming: presentation falls back to sniffing
   // the decrypted bytes on the full-buffer path below.
   const mimeIsKnown = Boolean(item.mimeType && item.mimeType !== 'application/octet-stream');
-  if (!raw && item.encrypted && unlockedKey && mimeIsKnown) {
+  // FBL large files skip single-piece FEE streaming; they're assembled below.
+  if (!raw && item.encrypted && unlockedKey && mimeIsKnown && !isFblCandidate(item)) {
     const swReady = await ensureFeeStreamServiceWorker();
     if (swReady) {
       let contentKeyBytes = unlockedKey.rawKeyMaterial;
@@ -611,7 +613,18 @@ export async function fetchAndPrepareMediaUrl(
         return null;
       };
 
-      raw = await tryFetch(candidates);
+      // FBL large file: manifest piece first, then leaf pieces; assembled
+      // bytes are the stored bytes, so decryption below is unchanged.
+      // A null result (legacy manifest / missing piece) keeps the legacy path.
+      if (isFblCandidate(item)) {
+        raw = await fetchFblStoredBytes(item, async (pieceCid) =>
+          tryFetch(
+            buildCandidateUrls({ ...item, pieceCid, fcid: undefined, mediaUrl: undefined }, config),
+          ),
+        );
+      }
+
+      if (!raw) raw = await tryFetch(candidates);
 
       // If direct FilBeam + gateway candidates missed on a sealed Filecoin piece, resolve on-chain PDP SPs
       if (!raw && item.pieceCid && config.synapseEnableCdn) {

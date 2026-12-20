@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 5175",
     "build": "tsc --noEmit && vite build",
-    "test": "node --experimental-strip-types --test src/lib/sniffMime.test.ts",
+    "test": "node --experimental-strip-types --test src/lib/sniffMime.test.ts src/lib/fbl.test.ts",
     "preview": "vite preview --host 0.0.0.0 --port 5175"
   },
   "dependencies": {
@@ -17,6 +17,7 @@
     "@icp-sdk/core": "6.1.2",
     "@icp-sdk/vetkeys": "0.7.0",
     "filecoin-encryption-envelope": "^0.1.2",
+    "haven-aol": "file:../haven-aol/packages/typescript",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "viem": "2.58.6"
