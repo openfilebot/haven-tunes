@@ -45,6 +45,15 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Checkout haven-aol sibling (file: dependency)
+        run: git clone --depth 1 https://github.com/openfilebot/haven-aol.git ../haven-aol
+
+      - name: Build haven-aol sibling
+        run: |
+          cd ../haven-aol/packages/typescript
+          npm ci
+          npm run build
+
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
