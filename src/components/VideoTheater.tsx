@@ -43,7 +43,7 @@ export function VideoTheater() {
           />
         ) : player.activeVideoUrl ? (
           <video
-            ref={player.videoElRef}
+            ref={(el) => player.bindVideoElement(el)}
             src={player.activeVideoUrl}
             poster={item.thumbnailUrl || undefined}
             controls

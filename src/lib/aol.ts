@@ -10,19 +10,23 @@ import {
 import type { HavenAolChainVariant, HavenConfig, MediaItem } from '../types';
 import { aolVariantFor, currentEpochNow } from './config';
 import { type Eip1193Provider, signTypedDataV4 } from './evm';
-import { decryptFileFee } from './fee';
 import {
-  closeFeeStreamSession,
-  ensureFeeStreamServiceWorker,
-  FeeStreamingSession,
-  registerFeeStreamSession,
-} from './feeStream';
-import { fetchFblStoredBytes, isFblCandidate } from './fbl';
+  bytesSource,
+  concatenateChunks,
+  fblStoredSource,
+  httpPieceSource,
+  openSealed,
+  sealedSize,
+  singleBlockCarSource,
+  type RandomAccessSource,
+  type SealedObject,
+} from 'haven-aol/stream';
+import { createStreamingPlayback, type StreamingPlayback } from 'haven-aol/stream-player';
+import { isFblRootCandidate } from 'haven-aol';
 import { getHavenOsBridge } from './osBridge';
 import { sniffMimeType } from './sniffMime';
 
-export { decryptFileFee, decryptFileFeeRange, deriveFeeKid, encryptFileFee, isFeeEnvelope } from './fee';
-export { closeFeeStreamSession, ensureFeeStreamServiceWorker, FeeStreamingSession } from './feeStream';
+export { isFeeEnvelope } from 'haven-aol/stream';
 
 const ChainVariantIdl = IDL.Variant({
   EthMainnet: IDL.Null,
@@ -251,10 +255,6 @@ export async function unlockGateViaVetKd(params: {
   };
 }
 
-async function importAesKey(raw: Uint8Array): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', toArrayBuffer(raw), { name: 'AES-GCM' }, false, ['decrypt']);
-}
-
 function unwrapIbeAesKey(
   vetKey: VetKey,
   gateJsonStr?: string,
@@ -278,57 +278,52 @@ function unwrapIbeAesKey(
 }
 
 /**
- * Decrypts Haven's canonical framed AES-GCM layout:
- *   1. `[12-byte base IV][u32LE idx][u32LE len][ct+16 tag]*` (chunk IV = baseIV XOR BE64(idx) in bytes 4..12)
- *   2. Legacy HVN1 framed stream `[4B "HVN1"][4B chunkCount][12B iv + 4B len + ct]*`
- *   3. Single-frame `[12-byte IV][ciphertext+tag]`
+ * The content KEK for one record, by value: the IBE-unwrapped per-file key
+ * when the gate record carries one and a VetKey is held, otherwise the
+ * gate's raw key material directly (the FEE A256KW recipient key). There
+ * is no legacy wrappedKey path. The key is never stored or logged here.
  */
-export async function decryptMediaBytes(
-  ciphertext: Uint8Array,
+function resolveContentKey(
   unlockedKey: UnlockedGateKey,
   gateJsonStr?: string,
   gateJson?: Record<string, unknown>,
-): Promise<Uint8Array> {
-  if (ciphertext.byteLength <= 28) {
-    throw new Error('This locked file looks damaged.');
-  }
-
-  let contentKeyBytes = unlockedKey.rawKeyMaterial;
-
-  // 1. Canonical Haven-AOL IBE unwrap using VetKey
+): Uint8Array {
   if (unlockedKey.vetKey) {
     try {
       const unwrapped = unwrapIbeAesKey(unlockedKey.vetKey, gateJsonStr, gateJson);
-      if (unwrapped && (unwrapped.byteLength === 32 || unwrapped.byteLength === 16)) {
-        contentKeyBytes = unwrapped;
-      }
+      if (unwrapped && unwrapped.byteLength === 32) return unwrapped;
     } catch {
-      // Fall through to legacy wrappedKey / direct key material
+      // Use the raw gate key material.
     }
   }
+  return unlockedKey.rawKeyMaterial;
+}
 
-  // 2. Fallback: AES-GCM wrappedKey in gateJson
-  if (
-    contentKeyBytes === unlockedKey.rawKeyMaterial &&
-    gateJson &&
-    typeof gateJson.wrappedKey === 'string' &&
-    typeof gateJson.iv === 'string'
-  ) {
-    try {
-      const kek = await importAesKey(unlockedKey.rawKeyMaterial);
-      const unwrapped = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: toArrayBuffer(fromBase64(gateJson.iv)) },
-        kek,
-        toArrayBuffer(fromBase64(gateJson.wrappedKey)),
-      );
-      contentKeyBytes = new Uint8Array(unwrapped);
-    } catch {
-      // fall back to direct key material
-    }
+/** Open a sealed source (single-block CAR wrap unwrapped) with the shared module. */
+async function openSealedSource(source: RandomAccessSource, kek: Uint8Array, signal?: AbortSignal): Promise<SealedObject> {
+  return openSealed(await singleBlockCarSource(source), { kek }, signal);
+}
+
+/** Decrypt a whole sealed payload held in memory to plaintext (FEE only). */
+async function decryptSealedBytes(bytes: Uint8Array, kek: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
+  const sealed = await openSealedSource(bytesSource(bytes), kek, signal);
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of sealed.chunks({ signal })) chunks.push(chunk);
+  return concatenateChunks(chunks);
+}
+
+/** Read a whole random-access source into memory (its stored/sealed bytes). */
+async function collectSource(source: RandomAccessSource): Promise<Uint8Array> {
+  const reader = (await source.openRange(0, source.size)).getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    total += value.byteLength;
   }
-
-  // FEE (FRC-0120) COSE_Encrypt Tag 96 / COSE_Encrypt0 Tag 16 streaming envelope
-  return decryptFileFee(ciphertext, contentKeyBytes);
+  return concatenateChunks(parts, total);
 }
 
 const LOCAL_MEDIA_CACHE_MAX_BYTES = 128 * 1024 * 1024;
@@ -449,11 +444,36 @@ function buildCandidateUrls(
   return candidates;
 }
 
-export async function fetchAndPrepareMediaUrl(
+export interface PreparedMedia {
+  objectUrl: string;
+  decrypted: boolean;
+  bytes: number;
+  sniffedMimeType?: string;
+  /** Shared streaming playback handle (MSE or whole-file Blob inside the player); null on the plain blob path. */
+  playback: StreamingPlayback | null;
+  /** Stop playback / revoke the URL when the caller is done with this entry. */
+  stop: () => void;
+}
+
+const isFblRecord = (item: MediaItem): boolean =>
+  Boolean(item.pieceCid && item.fcid && isFblRootCandidate(item.fcid));
+
+/**
+ * Prepare a playable URL for one record.
+ *
+ * Encrypted records with a known audio/video MIME stream through the
+ * shared `haven-aol/stream-player` (MSE + seek restart; its internal
+ * whole-file Blob path when MSE is unavailable) when `streaming` is set.
+ * Everything else (unknown MIME needing a sniff, images, downloads,
+ * unencrypted records) takes the whole-buffer path, decrypting FEE
+ * envelopes through `haven-aol/stream` only. There is no legacy format.
+ */
+export async function prepareMediaUrl(
   item: MediaItem,
   config: HavenConfig,
   unlockedKey?: UnlockedGateKey,
-): Promise<{ objectUrl: string; decrypted: boolean; bytes: number; sniffedMimeType?: string }> {
+  opts?: { streaming?: boolean; signal?: AbortSignal },
+): Promise<PreparedMedia> {
   const initialCandidates = buildCandidateUrls(item, config);
   if (initialCandidates.length === 0) {
     throw new Error('This file has no playable copy attached yet.');
@@ -485,48 +505,89 @@ export async function fetchAndPrepareMediaUrl(
     raw = localRawMediaCache.get(cacheKey) ?? null;
   }
 
-  // 2b. Progressive seekable FEE streaming (O(1) CARv1 index + pre-unwrapped CEK + HTTP Range)
-  // Unknown-mime records skip streaming: presentation falls back to sniffing
-  // the decrypted bytes on the full-buffer path below.
   const mimeIsKnown = Boolean(item.mimeType && item.mimeType !== 'application/octet-stream');
-  // FBL large files skip single-piece FEE streaming; they're assembled below.
-  if (!raw && item.encrypted && unlockedKey && mimeIsKnown && !isFblCandidate(item)) {
-    const swReady = await ensureFeeStreamServiceWorker();
-    if (swReady) {
-      let contentKeyBytes = unlockedKey.rawKeyMaterial;
-      if (unlockedKey.vetKey) {
-        try {
-          const unwrapped = unwrapIbeAesKey(unlockedKey.vetKey, item.gateJsonStr, item.gateJson);
-          if (unwrapped && unwrapped.byteLength === 32) {
-            contentKeyBytes = unwrapped;
-          }
-        } catch {
-          // Use rawKeyMaterial
-        }
+  const streamableMime = Boolean(item.mimeType && (/^(audio|video)\//.test(item.mimeType)));
+  const signal = opts?.signal;
+
+  // Full-piece fetch by PieceCID across this record's candidate URLs
+  // (used for the FBL manifest and, via fblStoredSource, its leaves).
+  const fetchPieceBytes = async (pieceCid: string): Promise<Uint8Array> => {
+    const urls = buildCandidateUrls({ ...item, pieceCid, fcid: undefined, mediaUrl: undefined }, config);
+    for (const u of urls) {
+      try {
+        const headers: Record<string, string> = {};
+        if (u.isSynapse && config.synapseApiKey) headers['X-API-KEY'] = config.synapseApiKey;
+        const resp = await fetch(u.url, { headers, signal });
+        if (resp.ok) return new Uint8Array(await resp.arrayBuffer());
+      } catch {
+        // next candidate
       }
-      for (const candidate of initialCandidates) {
-        try {
-          const headers: Record<string, string> = {};
-          if (candidate.isSynapse && config.synapseApiKey) {
-            headers['X-API-KEY'] = config.synapseApiKey;
-          }
-          const session = await FeeStreamingSession.open({
-            url: candidate.url,
-            headers,
-            kek: contentKeyBytes,
-            mimeType: item.mimeType || 'video/mp4',
-          });
-          if (session) {
-            const streamUrl = registerFeeStreamSession(session);
-            return {
-              objectUrl: streamUrl,
-              decrypted: true,
-              bytes: session.totalPlaintextLength,
-            };
-          }
-        } catch {
-          // Try next candidate or fall back to full-buffer download
+    }
+    throw new Error(`Could not fetch piece ${pieceCid}.`);
+  };
+
+  // A random-access source over the record's sealed bytes. FBL records
+  // stream through the manifest + leaf pieces; a manifest with no leaf
+  // index is single-piece. Other records use an HTTP Range piece source.
+  const sealedSourceForCandidate = async (candidateUrl: string, isSynapse: boolean): Promise<RandomAccessSource> => {
+    if (isFblRecord(item) && item.pieceCid && item.fcid) {
+      const manifestBytes = await fetchPieceBytes(item.pieceCid);
+      const fbl = await fblStoredSource({
+        rootCid: item.fcid,
+        manifestBytes,
+        fetchPiece: fetchPieceBytes,
+      });
+      return fbl ?? bytesSource(manifestBytes);
+    }
+    const headers: Record<string, string> = {};
+    if (isSynapse && config.synapseApiKey) headers['X-API-KEY'] = config.synapseApiKey;
+    const piece = await httpPieceSource(candidateUrl, {
+      signal,
+      fetchImpl: (input, init) =>
+        fetch(input as string, { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), ...headers } }),
+    });
+    return piece;
+  };
+
+  // 2b. Shared streaming playback: HTTP Range pieces -> openSealed ->
+  // createStreamingPlayback (MSE, or its internal whole-file Blob path).
+  // Unknown-MIME records skip streaming: sniffing the decrypted bytes on
+  // the full-buffer path below decides their player. If every candidate
+  // fails to open as a sealed object, the full-buffer fetch below retries
+  // retrieval and surfaces its own error.
+  if (!raw && opts?.streaming && item.encrypted && unlockedKey && mimeIsKnown && streamableMime) {
+    const contentKeyBytes = resolveContentKey(unlockedKey, item.gateJsonStr, item.gateJson);
+    const seenFbl = isFblRecord(item);
+    for (const candidate of initialCandidates) {
+      let playback: StreamingPlayback | null = null;
+      try {
+        const source = await sealedSourceForCandidate(candidate.url, candidate.isSynapse);
+        const sealed = await openSealedSource(source, contentKeyBytes, signal);
+        let blobUrl: string | null = null;
+        playback = createStreamingPlayback(sealed, {
+          mimeType: item.mimeType!,
+          signal,
+          onUrl: (u) => { blobUrl = u; },
+        });
+        const objectUrl = playback.url ?? blobUrl;
+        if (!objectUrl) {
+          await playback.done; // Blob path: resolves once onUrl has fired.
         }
+        const url = playback.url ?? blobUrl;
+        if (!url) throw new Error('Streaming player produced no playable URL.');
+        const bytes = await sealedSize(sealed).catch(() => 0);
+        const handle = playback;
+        return {
+          objectUrl: url,
+          decrypted: true,
+          bytes,
+          playback: handle,
+          stop: () => handle.stop(),
+        };
+      } catch {
+        playback?.stop();
+        if (seenFbl) break; // FBL source is candidate-independent past the manifest fetch.
+        // Try next candidate or fall back to full-buffer download
       }
     }
   }
@@ -613,15 +674,25 @@ export async function fetchAndPrepareMediaUrl(
         return null;
       };
 
-      // FBL large file: manifest piece first, then leaf pieces; assembled
-      // bytes are the stored bytes, so decryption below is unchanged.
-      // A null result (legacy manifest / missing piece) keeps the legacy path.
-      if (isFblCandidate(item)) {
-        raw = await fetchFblStoredBytes(item, async (pieceCid) =>
-          tryFetch(
-            buildCandidateUrls({ ...item, pieceCid, fcid: undefined, mediaUrl: undefined }, config),
-          ),
+      // FBL large file: manifest piece first, then leaf pieces via the
+      // shared fblStoredSource; the assembled bytes are the stored bytes,
+      // so decryption below is unchanged. A manifest with no leaf index
+      // is a single-piece record: its bytes are the piece itself.
+      if (isFblRecord(item) && item.pieceCid && item.fcid) {
+        const manifestBytes = await tryFetch(
+          buildCandidateUrls({ ...item, pieceCid: item.pieceCid, fcid: undefined, mediaUrl: undefined }, config),
         );
+        if (manifestBytes) {
+          const fbl = await fblStoredSource({
+            rootCid: item.fcid,
+            manifestBytes,
+            fetchPiece: async (pieceCid) =>
+              (await tryFetch(
+                buildCandidateUrls({ ...item, pieceCid, fcid: undefined, mediaUrl: undefined }, config),
+              )) ?? (() => { throw new Error(`Could not fetch piece ${pieceCid}.`); })(),
+          }).catch(() => null);
+          raw = fbl ? await collectSource(fbl) : manifestBytes;
+        }
       }
 
       if (!raw) raw = await tryFetch(candidates);
@@ -681,12 +752,29 @@ export async function fetchAndPrepareMediaUrl(
     if (!unlockedKey) {
       throw new Error('This one is locked — unlock its folder once first.');
     }
-    const plain = await decryptMediaBytes(raw, unlockedKey, item.gateJsonStr, item.gateJson);
+    const kek = resolveContentKey(unlockedKey, item.gateJsonStr, item.gateJson);
+    const plain = await decryptSealedBytes(raw, kek, signal);
     const sniffed = mimeIsKnown ? undefined : sniffMimeType(plain);
     const blob = new Blob([toArrayBuffer(plain)], { type: sniffed || item.mimeType || 'video/mp4' });
-    return { objectUrl: URL.createObjectURL(blob), decrypted: true, bytes: plain.byteLength, sniffedMimeType: sniffed };
+    const objectUrl = URL.createObjectURL(blob);
+    return { objectUrl, decrypted: true, bytes: plain.byteLength, sniffedMimeType: sniffed, playback: null, stop: () => URL.revokeObjectURL(objectUrl) };
   }
 
   const blob = new Blob([toArrayBuffer(raw)], { type: sniffedMimeType || item.mimeType || 'video/mp4' });
-  return { objectUrl: URL.createObjectURL(blob), decrypted: false, bytes: raw.byteLength, sniffedMimeType };
+  const objectUrl = URL.createObjectURL(blob);
+  return { objectUrl, decrypted: false, bytes: raw.byteLength, sniffedMimeType, playback: null, stop: () => URL.revokeObjectURL(objectUrl) };
+}
+
+/**
+ * Whole-buffer preparation for non-playback consumers (skin loading,
+ * downloads): never returns a streaming (MSE) URL. Playback callers use
+ * {@link prepareMediaUrl} with `streaming: true` instead.
+ */
+export async function fetchAndPrepareMediaUrl(
+  item: MediaItem,
+  config: HavenConfig,
+  unlockedKey?: UnlockedGateKey,
+): Promise<{ objectUrl: string; decrypted: boolean; bytes: number; sniffedMimeType?: string }> {
+  const { objectUrl, decrypted, bytes, sniffedMimeType } = await prepareMediaUrl(item, config, unlockedKey);
+  return { objectUrl, decrypted, bytes, sniffedMimeType };
 }

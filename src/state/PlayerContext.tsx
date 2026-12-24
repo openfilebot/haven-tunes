@@ -8,7 +8,8 @@ import {
   type ReactNode,
 } from 'react';
 import type { MediaItem, RepeatMode } from '../types';
-import { closeFeeStreamSession, fetchAndPrepareMediaUrl } from '../lib/aol';
+import { prepareMediaUrl, type PreparedMedia } from '../lib/aol';
+import type { MediaElementLike } from 'haven-aol/stream-player';
 import { RetroSynthEngine } from '../lib/synth';
 import { plainToastError, useHaven } from './HavenContext';
 
@@ -38,6 +39,7 @@ interface PlayerContextValue {
   toggleShuffle: () => void;
   cycleRepeat: () => void;
   videoElRef: React.RefObject<HTMLVideoElement | null>;
+  bindVideoElement: (el: HTMLVideoElement | null) => void;
   onVideoTimeUpdate: (time: number, dur: number) => void;
   onVideoPlayingChange: (playing: boolean) => void;
   onVideoEnded: () => void;
@@ -110,7 +112,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const synthRef = useRef<RetroSynthEngine | null>(null);
   const synthTimerRef = useRef<number | null>(null);
-  const blobUrlCache = useRef<Map<string, string>>(new Map());
+  const blobUrlCache = useRef<Map<string, PreparedMedia>>(new Map());
+  const activePlaybackRef = useRef<PreparedMedia['playback']>(null);
   const sniffedMimeCache = useRef<Map<string, string>>(new Map());
   const nextRef = useRef<() => void>(() => {});
   // Playback sequencing: rapid track changes race each other's async
@@ -127,10 +130,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       audio.pause();
       synthRef.current?.stop();
       if (synthTimerRef.current) clearInterval(synthTimerRef.current);
-      for (const u of blobUrlCache.current.values()) {
-        closeFeeStreamSession(u);
-        URL.revokeObjectURL(u);
-      }
+      for (const entry of blobUrlCache.current.values()) entry.stop();
+      activePlaybackRef.current?.stop();
+      activePlaybackRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -209,7 +211,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           if (!unlockedKey) return;
         }
 
-        let objectUrl = blobUrlCache.current.get(item.id);
+        // A previous track's MSE handle must not keep pumping into a
+        // detached element; cached blob entries stay alive for replay.
+        if (activePlaybackRef.current?.streaming) {
+          activePlaybackRef.current.stop();
+          activePlaybackRef.current = null;
+        }
+        let prepared = blobUrlCache.current.get(item.id);
+        let objectUrl = prepared?.objectUrl;
         let sniffedMimeType = sniffedMimeCache.current.get(item.id);
         if (!objectUrl) {
           setLoadStatus(
@@ -217,15 +226,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
               ? 'Fetching Filecoin piece & decrypting AES-256-GCM…'
               : 'Buffering media stream…',
           );
-          const prepared = await fetchAndPrepareMediaUrl(item, haven.config, unlockedKey);
+          prepared = await prepareMediaUrl(item, haven.config, unlockedKey, { streaming: true });
           if (!isCurrent()) {
-            URL.revokeObjectURL(prepared.objectUrl);
+            prepared.stop();
             return;
           }
           objectUrl = prepared.objectUrl;
           sniffedMimeType = prepared.sniffedMimeType;
           if (sniffedMimeType) sniffedMimeCache.current.set(item.id, sniffedMimeType);
-          blobUrlCache.current.set(item.id, objectUrl);
+          // MSE handles are single-use (their MediaSource ends with the
+          // pump); only whole-buffer / blob-fallback entries are cached.
+          if (!prepared.playback?.streaming) blobUrlCache.current.set(item.id, prepared);
           // Bound the cache: blobs hold full decrypted bytes in memory.
           // Evict oldest-inserted (never the item just cached).
           while (blobUrlCache.current.size > 20) {
@@ -233,10 +244,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             for (const key of blobUrlCache.current.keys()) {
               if (key === item.id) continue;
               const stale = blobUrlCache.current.get(key);
-              if (stale) {
-                closeFeeStreamSession(stale);
-                URL.revokeObjectURL(stale);
-              }
+              if (stale) stale.stop();
               blobUrlCache.current.delete(key);
               sniffedMimeCache.current.delete(key);
               evicted = true;
@@ -245,6 +253,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             if (!evicted) break;
           }
         }
+        activePlaybackRef.current = prepared?.playback ?? null;
+        if (prepared?.playback && videoElRef.current) prepared.playback.bindMedia(videoElRef.current as unknown as MediaElementLike);
         if (!isCurrent()) return;
 
         setActiveMediaUrl(objectUrl);
@@ -284,6 +294,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           setTheaterOpen(false);
           const audio = audioRef.current;
           if (audio) {
+            if (prepared?.playback) prepared.playback.bindMedia(audio as unknown as MediaElementLike);
             audio.src = objectUrl;
             audio.volume = volume;
             audio.ontimeupdate = () => setCurrentTime(audio.currentTime);
@@ -336,6 +347,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     },
     [haven, startDemoTimer, stopAll, volume],
   );
+
+  // VideoTheater's <video> ref callback: hand the mounted element to the
+  // shared streaming player so unbuffered seeks restart decryption there.
+  const bindVideoElement = useCallback((el: HTMLVideoElement | null) => {
+    videoElRef.current = el;
+    if (el) activePlaybackRef.current?.bindMedia(el as unknown as MediaElementLike);
+  }, []);
 
   const togglePlay = useCallback(() => {
     if (!currentItem) {
@@ -666,6 +684,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         toggleShuffle,
         cycleRepeat,
         videoElRef,
+        bindVideoElement,
         onVideoTimeUpdate,
         onVideoPlayingChange,
         onVideoEnded,

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { cidBytesToStr, encodeRoot } from 'haven-aol';
-import { fetchFblStoredBytes, isFblCandidate } from './fbl.ts';
+import { isFblRootCandidate } from 'haven-aol';
+import { fblStoredSource } from 'haven-aol/stream';
 
 // Minimal CARv1 + DAG-CBOR fixture builders (test-only).
 
@@ -77,50 +78,62 @@ function fixture(file: Uint8Array, leafSizes: number[], withIndex = true) {
   dataByPiece.set('bafkzcibmanifestpiece', pieceCar(manifest, rawCid(manifest)));
   return {
     item: { pieceCid: 'bafkzcibmanifestpiece', fcid: cidBytesToStr(rootCid) },
-    fetchPiece: async (piece: string) => dataByPiece.get(piece) ?? null,
+    manifestBytes: manifest,
+    fetchPiece: async (piece: string) => {
+      const bytes = dataByPiece.get(piece);
+      if (!bytes) throw new Error(`unexpected piece fetch: ${piece}`);
+      return bytes;
+    },
   };
 }
 
 const fileBytes = new Uint8Array(1000).map((_, i) => (i * 7 + 3) & 0xff);
 
-describe('isFblCandidate', () => {
-  it('requires piece + dag-cbor fcid', () => {
+describe('isFblRootCandidate (shared haven-aol)', () => {
+  it('requires a dag-cbor fcid', () => {
     const { item } = fixture(fileBytes, [400, 600]);
-    assert.equal(isFblCandidate(item), true);
-    assert.equal(isFblCandidate({ fcid: item.fcid }), false); // clear fcid-only: legacy
-    assert.equal(isFblCandidate({ pieceCid: item.pieceCid }), false);
-    assert.equal(isFblCandidate({ pieceCid: item.pieceCid, fcid: cidBytesToStr(rawCid(fileBytes)) }), false);
-    assert.equal(isFblCandidate({ pieceCid: item.pieceCid, fcid: 'not-a-cid' }), false);
+    assert.equal(isFblRootCandidate(item.fcid), true);
+    assert.equal(isFblRootCandidate(cidBytesToStr(rawCid(fileBytes))), false);
+    assert.equal(isFblRootCandidate('not-a-cid'), false);
   });
 });
 
-describe('fetchFblStoredBytes', () => {
+async function collect(source: Awaited<ReturnType<typeof fblStoredSource>>): Promise<Uint8Array> {
+  const reader = (await source!.openRange(0, source!.size)).getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    total += value.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) { out.set(part, at); at += part.byteLength; }
+  return out;
+}
+
+describe('fblStoredSource (shared haven-aol/stream)', () => {
   it('assembles stored bytes across leaves in chunks', async () => {
-    const { item, fetchPiece } = fixture(fileBytes, [333, 333, 334]);
-    const out = await fetchFblStoredBytes(item, fetchPiece, 128);
-    assert.deepEqual(out, fileBytes);
+    const fx = fixture(fileBytes, [333, 333, 334]);
+    const source = await fblStoredSource({ rootCid: fx.item.fcid, manifestBytes: fx.manifestBytes, fetchPiece: fx.fetchPiece });
+    assert.ok(source);
+    assert.deepEqual(await collect(source), fileBytes);
   });
 
-  it('returns null for a manifest without a piece index (legacy path)', async () => {
-    const { item, fetchPiece } = fixture(fileBytes, [500, 500], false);
-    assert.equal(await fetchFblStoredBytes(item, fetchPiece), null);
+  it('returns null for a manifest without a piece index (single-piece record)', async () => {
+    const fx = fixture(fileBytes, [500, 500], false);
+    assert.equal(await fblStoredSource({ rootCid: fx.item.fcid, manifestBytes: fx.manifestBytes, fetchPiece: fx.fetchPiece }), null);
   });
 
-  it('returns null without fetching for fcid-only / single-piece records', async () => {
-    let calls = 0;
-    const fetchPiece = async () => { calls++; return null; };
-    assert.equal(await fetchFblStoredBytes({ fcid: 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi' }, fetchPiece), null);
-    assert.equal(calls, 0);
-  });
-
-  it('returns null when a leaf piece is missing', async () => {
-    const { item, fetchPiece } = fixture(fileBytes, [500, 500]);
-    const partial = async (p: string) => (p.endsWith('leaf1piece') ? null : fetchPiece(p));
-    assert.equal(await fetchFblStoredBytes(item, partial), null);
-  });
-
-  it('returns null when the manifest piece is not a CAR', async () => {
-    const { item } = fixture(fileBytes, [500, 500]);
-    assert.equal(await fetchFblStoredBytes(item, async () => new Uint8Array([1, 2, 3])), null);
+  it('propagates leaf fetch failures once the layout is proven', async () => {
+    const fx = fixture(fileBytes, [500, 500]);
+    const partial = async (piece: string) => {
+      if (piece.endsWith('leaf1piece')) throw new Error('leaf piece unavailable');
+      return fx.fetchPiece(piece);
+    };
+    const source = await fblStoredSource({ rootCid: fx.item.fcid, manifestBytes: fx.manifestBytes, fetchPiece: partial });
+    await assert.rejects(collect(source), /leaf piece unavailable/);
   });
 });
